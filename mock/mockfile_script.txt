@@ -1,0 +1,446 @@
+import fiona
+#with fiona.open("Cleaned Shapefile/DC_Shapefile.shp") as src:
+#    print(src.schema)      # geometry type + field names/types/widths
+#    print(src.crs)         # coordinate system
+#    print(len(src))        # feature count
+#    print(src.bounds)      # extent -- round or omit if location is sensitive
+
+#!/usr/bin/env python3
+"""
+Generate a synthetic point shapefile matching the structure of the
+datacenters dataset:
+
+    {'properties': {'name': 'str:80', 'id': 'int:18',
+                    'company_na': 'str:80', 'company_id': 'int:18',
+                    'stage': 'str:80', 'type': 'str:80',
+                    'latitude': 'float:24.15', 'longitude': 'float:24.15',
+                    'city': 'str:80', 'whitespace': 'int:18',
+                    'building_s': 'int:18', 'power_mw': 'float:24.15',
+                    'pue': 'float:24.15', 'year_opera': 'int:18',
+                    'State': 'str:80'},
+     'geometry': 'Point'}
+    EPSG:4326, 4283 features
+
+NO REAL LOCATIONS. Cluster centres are drawn pseudo-randomly from SEED
+and given invented city names; they do not correspond to real cities,
+metro areas or facilities. Company names, site names and all numeric
+attributes are invented too.
+
+The only geographic reference retained is a deliberately coarse outline
+of the continental US, used solely to keep points on land so that plots
+look sensible.
+
+"""
+
+import random
+
+N_FEATURES = 4283
+OUTPUT = "mock_datacenters.shp"
+SEED = 42
+ENCODING = "utf-8"
+CRS = "EPSG:4326"
+
+CLUSTER_SPREAD = 0.25        # degrees of random offset from city centre
+OFFSET_SHAPE = "gauss"       # "uniform" or "gauss"
+USE_MARKET_WEIGHTS = True    # False -> every city equally likely
+USE_LAND_MASK = True         # keep generated points off water
+GLOBAL_OFFSET = (0.0, 0.0)   # (d_lon, d_lat) applied to every point
+
+SCHEMA = {
+    "geometry": "Point",
+    "properties": {
+        "name": "str:80",
+        "id": "int:18",
+        "company_na": "str:80",
+        "company_id": "int:18",
+        "stage": "str:80",
+        "type": "str:80",
+        "latitude": "float:24.15",
+        "longitude": "float:24.15",
+        "city": "str:80",
+        "whitespace": "int:18",
+        "building_s": "int:18",
+        "power_mw": "float:24.15",
+        "pue": "float:24.15",
+        "year_opera": "int:18",
+        "State": "str:80",
+    },
+}
+
+# Coarse land outline (continental US), ~50 vertices.
+
+LAND_RING = [
+    (-124.7, 48.4), (-124.2, 46.3), (-124.0, 43.5), (-124.4, 40.4),
+    (-122.4, 37.2), (-120.6, 34.5), (-117.2, 32.5), (-114.8, 32.5),
+    (-111.1, 31.3), (-108.2, 31.3), (-106.5, 31.8), (-104.9, 30.6),
+    (-102.4, 29.8), (-101.0, 29.8), (-99.2, 26.4), (-97.2, 25.8),
+    (-97.4, 27.8), (-95.0, 29.0), (-93.8, 29.6), (-91.0, 29.2),
+    (-89.4, 29.2), (-88.0, 30.4), (-85.6, 29.7), (-84.0, 30.1),
+    (-82.8, 27.9), (-81.1, 25.2), (-80.1, 26.5), (-81.0, 29.0),
+    (-80.9, 32.0), (-78.5, 33.9), (-75.8, 35.2), (-76.0, 37.0),
+    (-75.1, 38.8), (-74.0, 40.5), (-71.9, 41.3), (-70.0, 41.7),
+    (-70.7, 43.1), (-67.1, 44.8), (-69.2, 47.4), (-71.5, 45.0),
+    (-74.7, 45.0), (-76.9, 44.0), (-79.2, 43.3), (-82.4, 41.7),
+    (-83.1, 42.3), (-82.5, 45.0), (-84.7, 46.0), (-88.4, 48.3),
+    (-93.0, 48.6), (-95.2, 49.0), (-104.0, 49.0), (-117.0, 49.0),
+    (-123.0, 49.0),
+]
+
+# The ring above cuts straight across the Great Lakes, so exclude them.
+WATER_BOXES = [
+    (-87.5, 41.8, -85.0, 45.8),   # Michigan
+    (-91.5, 46.7, -85.0, 48.7),   # Superior
+    (-84.2, 43.3, -80.0, 46.1),   # Huron
+    (-83.2, 41.6, -79.2, 42.8),   # Erie
+    (-79.2, 43.3, -76.5, 44.1),   # Ontario
+]
+
+
+def in_ring(lon, lat, ring=LAND_RING):
+    """Ray-casting point-in-polygon."""
+    inside = False
+    n = len(ring)
+    for i in range(n):
+        x1, y1 = ring[i]
+        x2, y2 = ring[(i + 1) % n]
+        if (y1 > lat) != (y2 > lat):
+            x_at = x1 + (lat - y1) * (x2 - x1) / (y2 - y1)
+            if lon < x_at:
+                inside = not inside
+    return inside
+
+
+def on_land(lon, lat):
+    if not USE_LAND_MASK:
+        return True
+    # A city core is on land by definition; the coarse ring/boxes below
+    # are too rough to be trusted near coasts and lakeshores.
+    for _c, _s, la, lo in METROS:
+        if abs(lon - lo) < 0.09 and abs(lat - la) < 0.09:
+            return True
+    for x0, y0, x1, y1 in WATER_BOXES:
+        if x0 <= lon <= x1 and y0 <= lat <= y1:
+            return False
+    return in_ring(lon, lat)
+
+# Invented place / company vocabulary
+
+# (city, State, city-centre lat, city-centre lon).
+#Each record picks a city uniformly at random and is then placed at a random offset from that centre, so the
+# per-city counts in the output are arbitrary and assert nothing about how many facilities really exist anywhere.
+METROS = [
+    ("Ashburn", "Virginia", 39.0438, -77.4874),
+    ("Sterling", "Virginia", 39.0062, -77.4286),
+    ("Manassas", "Virginia", 38.7509, -77.4753),
+    ("Richmond", "Virginia", 37.5407, -77.4360),
+    ("Boydton", "Virginia", 36.6676, -78.3875),
+    ("Dallas", "Texas", 32.7767, -96.7970),
+    ("Fort Worth", "Texas", 32.7555, -97.3308),
+    ("San Antonio", "Texas", 29.4241, -98.4936),
+    ("Houston", "Texas", 29.7604, -95.3698),
+    ("Austin", "Texas", 30.2672, -97.7431),
+    ("Phoenix", "Arizona", 33.4484, -112.0740),
+    ("Mesa", "Arizona", 33.4152, -111.8315),
+    ("Chandler", "Arizona", 33.3062, -111.8413),
+    ("Chicago", "Illinois", 41.8781, -87.6298),
+    ("Elk Grove Village", "Illinois", 42.0039, -87.9703),
+    ("Atlanta", "Georgia", 33.7490, -84.3880),
+    ("Douglasville", "Georgia", 33.7515, -84.7477),
+    ("Santa Clara", "California", 37.3541, -121.9552),
+    ("San Jose", "California", 37.3382, -121.8863),
+    ("Los Angeles", "California", 34.0522, -118.2437),
+    ("Sacramento", "California", 38.5816, -121.4944),
+    ("Hillsboro", "Oregon", 45.5229, -122.9898),
+    ("Portland", "Oregon", 45.5152, -122.6784),
+    ("Prineville", "Oregon", 44.2998, -120.8345),
+    ("Umatilla", "Oregon", 45.9174, -119.3428),
+    ("Quincy", "Washington", 47.2343, -119.8523),
+    ("Seattle", "Washington", 47.6062, -122.3321),
+    ("Las Vegas", "Nevada", 36.1699, -115.1398),
+    ("Reno", "Nevada", 39.5296, -119.8138),
+    ("Salt Lake City", "Utah", 40.7608, -111.8910),
+    ("Denver", "Colorado", 39.7392, -104.9903),
+    ("Omaha", "Nebraska", 41.2565, -95.9345),
+    ("Council Bluffs", "Iowa", 41.2619, -95.8608),
+    ("Des Moines", "Iowa", 41.5868, -93.6250),
+    ("Kansas City", "Missouri", 39.0997, -94.5786),
+    ("St. Louis", "Missouri", 38.6270, -90.1994),
+    ("New Albany", "Ohio", 40.0812, -82.8088),
+    ("Columbus", "Ohio", 39.9612, -82.9988),
+    ("Hilliard", "Ohio", 40.0334, -83.1582),
+    ("Detroit", "Michigan", 42.3314, -83.0458),
+    ("Minneapolis", "Minnesota", 44.9778, -93.2650),
+    ("Milwaukee", "Wisconsin", 43.0389, -87.9065),
+    ("Mount Pleasant", "Wisconsin", 42.7183, -87.9012),
+    ("Indianapolis", "Indiana", 39.7684, -86.1581),
+    ("Nashville", "Tennessee", 36.1627, -86.7816),
+    ("Memphis", "Tennessee", 35.1495, -90.0490),
+    ("Charlotte", "North Carolina", 35.2271, -80.8431),
+    ("Raleigh", "North Carolina", 35.7796, -78.6382),
+    ("Maiden", "North Carolina", 35.5765, -81.2112),
+    ("Jacksonville", "Florida", 30.3322, -81.6557),
+    ("Miami", "Florida", 25.7617, -80.1918),
+    ("Tampa", "Florida", 27.9506, -82.4572),
+    ("Orlando", "Florida", 28.5383, -81.3792),
+    ("New York", "New York", 40.7128, -74.0060),
+    ("Buffalo", "New York", 42.8864, -78.8784),
+    ("Secaucus", "New Jersey", 40.7895, -74.0565),
+    ("Piscataway", "New Jersey", 40.4993, -74.3946),
+    ("Philadelphia", "Pennsylvania", 39.9526, -75.1652),
+    ("Pittsburgh", "Pennsylvania", 40.4406, -79.9959),
+    ("Boston", "Massachusetts", 42.3601, -71.0589),
+    ("Needham", "Massachusetts", 42.2809, -71.2378),
+    ("Hartford", "Connecticut", 41.7658, -72.6734),
+    ("Providence", "Rhode Island", 41.8240, -71.4128),
+    ("Baltimore", "Maryland", 39.2904, -76.6122),
+    ("Silver Spring", "Maryland", 38.9907, -77.0261),
+    ("Wilmington", "Delaware", 39.7391, -75.5398),
+    ("Charleston", "South Carolina", 32.7765, -79.9311),
+    ("Birmingham", "Alabama", 33.5186, -86.8104),
+    ("Huntsville", "Alabama", 34.7304, -86.5861),
+    ("Jackson", "Mississippi", 32.2988, -90.1848),
+    ("New Orleans", "Louisiana", 29.9511, -90.0715),
+    ("Little Rock", "Arkansas", 34.7465, -92.2896),
+    ("Oklahoma City", "Oklahoma", 35.4676, -97.5164),
+    ("Tulsa", "Oklahoma", 36.1540, -95.9928),
+    ("Albuquerque", "New Mexico", 35.0844, -106.6504),
+    ("Boise", "Idaho", 43.6150, -116.2023),
+    ("Cheyenne", "Wyoming", 41.1400, -104.8202),
+    ("Billings", "Montana", 45.7833, -108.5007),
+    ("Sioux Falls", "South Dakota", 43.5460, -96.7313),
+    ("Fargo", "North Dakota", 46.8772, -96.7898),
+    ("Louisville", "Kentucky", 38.2527, -85.7585),
+    ("Wichita", "Kansas", 37.6872, -97.3301),
+    ("Portland", "Maine", 43.6591, -70.2568),
+    ("Manchester", "New Hampshire", 42.9956, -71.4548),
+    ("Burlington", "Vermont", 44.4759, -73.2121),
+    ("Charleston", "West Virginia", 38.3498, -81.6326),
+]
+
+COMPANY_STEMS = [
+    "Northgate", "Bluewater", "Redstone", "Ironvale", "Cascadia",
+    "Meridian", "Silverpine", "Vantage Hollow", "Copperline", "Ninestone",
+    "Brightfield", "Kestrel", "Anvil Ridge", "Palladium", "Halcyon",
+    "Draycott", "Eastmark", "Foxbridge", "Granite Bay", "Lumenfield",
+    "Orchard Gate", "Pinnacle Hollow", "Quarrystone", "Riverbend",
+    "Summit Loop", "Thornwood", "Umbra", "Verdant Line", "Westhaven",
+    "Yarrow", "Zephyr Point", "Ashcombe", "Brandywell",
+]
+COMPANY_SUFFIXES = [
+    "Data Centers", "Digital", "Infrastructure", "Networks", "Colocation",
+    "Cloud Services", "Technology Group", "Facilities", "Hosting",
+    "Interconnect", "Compute", "Realty Trust",
+]
+
+STAGES = [("Operational", 0.62), ("Under Construction", 0.16),
+          ("Planned", 0.13), ("Announced", 0.06), ("Decommissioned", 0.03)]
+
+TYPES = [("Colocation", 0.42), ("Hyperscale", 0.24), ("Enterprise", 0.18),
+         ("Edge", 0.11), ("Wholesale", 0.05)]
+
+SITE_QUALIFIERS = ["Campus", "Facility", "Data Center", "Site", "Complex",
+                   "Hall", "Exchange", "Node"]
+
+def weighted_choice(pairs):
+    return random.choices([p[0] for p in pairs],
+                          weights=[p[1] for p in pairs], k=1)[0]
+
+
+# Relative market size, keyed by (city, State) because some city names
+# repeat across states. Anything absent gets weight 1. These are rough
+# assumptions about market activity, not counts from any dataset, they
+# only shape how many synthetic records land in each city.
+MARKET_WEIGHTS = {
+    ("Ashburn", "Virginia"): 90, ("Sterling", "Virginia"): 30,
+    ("Manassas", "Virginia"): 22, ("Dallas", "Texas"): 45,
+    ("Phoenix", "Arizona"): 38, ("Chicago", "Illinois"): 40,
+    ("Atlanta", "Georgia"): 30, ("Santa Clara", "California"): 34,
+    ("New York", "New York"): 26, ("Los Angeles", "California"): 24,
+    ("San Jose", "California"): 20, ("Hillsboro", "Oregon"): 18,
+    ("Secaucus", "New Jersey"): 18, ("Houston", "Texas"): 16,
+    ("Seattle", "Washington"): 16, ("Las Vegas", "Nevada"): 15,
+    ("Mesa", "Arizona"): 14, ("Fort Worth", "Texas"): 14,
+    ("Denver", "Colorado"): 14, ("Boston", "Massachusetts"): 14,
+    ("Miami", "Florida"): 14, ("Austin", "Texas"): 13,
+    ("Columbus", "Ohio"): 13, ("Quincy", "Washington"): 12,
+    ("New Albany", "Ohio"): 12, ("Piscataway", "New Jersey"): 12,
+    ("San Antonio", "Texas"): 12, ("Elk Grove Village", "Illinois"): 12,
+    ("Chandler", "Arizona"): 11, ("Salt Lake City", "Utah"): 11,
+    ("Charlotte", "North Carolina"): 10, ("Omaha", "Nebraska"): 10,
+    ("Reno", "Nevada"): 10, ("Portland", "Oregon"): 10,
+    ("Minneapolis", "Minnesota"): 10, ("Philadelphia", "Pennsylvania"): 10,
+}
+
+
+def market_weight(city, state):
+    if not USE_MARKET_WEIGHTS:
+        return 1
+    return MARKET_WEIGHTS.get((city, state), 1)
+
+
+def build_clusters():
+    """One entry per city; coordinates are city centres only."""
+    return [{"city": c, "state": s, "lat": la, "lon": lo,
+             "weight": market_weight(c, s)}
+            for c, s, la, lo in METROS]
+
+
+def build_companies(n=180):
+    """Stable company table so company_id repeats across sites."""
+    companies, used = [], set()
+    cid = 100001
+    while len(companies) < n:
+        nm = f"{random.choice(COMPANY_STEMS)} {random.choice(COMPANY_SUFFIXES)}"
+        if nm in used:
+            continue
+        used.add(nm)
+        companies.append((cid, nm[:80], random.random() ** 2))
+        cid += random.randint(1, 40)
+    return companies
+
+
+def offset_from(cluster, scale=1.0):
+    """Random displacement from the city centre.
+    "uniform" fills a square evenly.
+    "gauss" concentrates near the centre and fades out; sigma is set to
+    half CLUSTER_SPREAD so ~95% of draws land inside the same footprint.
+    The 1.3 on longitude compensates for cos(latitude) at mid-latitudes,
+    making the footprint roughly square in kilometres rather than degrees.
+    """
+    sx = CLUSTER_SPREAD * 1.3 * scale
+    sy = CLUSTER_SPREAD * scale
+    if OFFSET_SHAPE == "gauss":
+        dlon = random.gauss(0.0, sx / 2.0)
+        dlat = random.gauss(0.0, sy / 2.0)
+    else:
+        dlon = random.uniform(-sx, sx)
+        dlat = random.uniform(-sy, sy)
+    return cluster["lon"] + dlon, cluster["lat"] + dlat
+
+
+def jittered(cluster):
+    """A randomly offset point near the cluster centre, preferring land.
+    """
+    for _ in range(40):
+        lon, lat = offset_from(cluster)
+        if on_land(lon, lat):
+            return lon, lat
+    return offset_from(cluster, scale=0.35)
+
+
+def make_record(fid, clusters, companies):
+    c = weighted_choice([(cl, cl["weight"]) for cl in clusters])
+    lon, lat = jittered(c)
+    lon += GLOBAL_OFFSET[0]
+    lat += GLOBAL_OFFSET[1]
+
+    cid, cname, _ = random.choices(
+        companies, weights=[1 + x[2] * 8 for x in companies], k=1)[0]
+
+    stage = weighted_choice(STAGES)
+    dc_type = weighted_choice(TYPES)
+
+    scale = {"Hyperscale": 6.0, "Wholesale": 3.0, "Colocation": 1.4,
+             "Enterprise": 1.0, "Edge": 0.18}[dc_type]
+    whitespace = int(max(1200, random.lognormvariate(10.2, 0.85) * scale))
+    building_s = int(whitespace * random.uniform(1.35, 2.4))
+
+    power_mw = round(whitespace * random.uniform(140, 260) / 1_000_000, 15)
+    pue = round(random.triangular(1.08, 1.85, 1.42), 15)
+
+    if stage == "Operational":
+        year = random.randint(1998, 2025)
+    elif stage == "Decommissioned":
+        year = random.randint(1996, 2018)
+    elif stage == "Under Construction":
+        year = random.randint(2026, 2027)
+    else:
+        year = random.randint(2027, 2031)
+
+    name = (f"{c['city']} {random.choice(SITE_QUALIFIERS)} "
+            f"{random.choice('ABCDEFGH')}{random.randint(1, 12)}")
+
+    return {
+        "geometry": {"type": "Point", "coordinates": (lon, lat)},
+        "properties": {
+            "name": name[:80],
+            "id": fid,
+            "company_na": cname,
+            "company_id": cid,
+            "stage": stage,
+            "type": dc_type,
+            "latitude": round(lat, 15),
+            "longitude": round(lon, 15),
+            "city": c["city"],
+            "whitespace": whitespace,
+            "building_s": building_s,
+            "power_mw": power_mw,
+            "pue": pue,
+            "year_opera": year,
+            "State": c["state"],
+        },
+    }
+
+
+def generate(n=N_FEATURES, seed=SEED):
+    if seed is not None:
+        random.seed(seed)
+    clusters = build_clusters()
+    companies = build_companies()
+    return [make_record(i + 1, clusters, companies) for i in range(n)]
+
+def write_with_fiona(records):
+    import fiona
+    with fiona.open(OUTPUT, "w", driver="ESRI Shapefile",
+                    schema=SCHEMA, crs=CRS, encoding=ENCODING) as dst:
+        dst.writerecords(records)
+
+
+def write_with_pyshp(records):
+    import shapefile
+    base = OUTPUT[:-4] if OUTPUT.endswith(".shp") else OUTPUT
+    w = shapefile.Writer(base, encoding=ENCODING)
+    for fname, spec in SCHEMA["properties"].items():
+        kind, dims = spec.split(":")
+        if kind == "int":
+            w.field(fname, "N", int(dims), 0)
+        else:
+            width, prec = dims.split(".")
+            w.field(fname, "F", int(width), int(prec))
+    order = list(SCHEMA["properties"])
+    for rec in records:
+        lon, lat = rec["geometry"]["coordinates"]
+        w.point(lon, lat)
+        w.record(*[rec["properties"][k] for k in order])
+    w.close()
+    with open(base + ".prj", "w") as fh:
+        fh.write('GEOGCS["GCS_WGS_1984",DATUM["D_WGS_1984",'
+                 'SPHEROID["WGS_1984",6378137.0,298.257223563]],'
+                 'PRIMEM["Greenwich",0.0],'
+                 'UNIT["Degree",0.0174532925199433]]')
+    with open(base + ".cpg", "w") as fh:
+        fh.write("UTF-8")
+
+
+def main():
+    records = generate()
+    try:
+        import fiona  # noqa: F401
+        write_with_fiona(records)
+        backend = "fiona"
+    except ImportError:
+        write_with_pyshp(records)
+        backend = "pyshp"
+
+    xs = [r["geometry"]["coordinates"][0] for r in records]
+    ys = [r["geometry"]["coordinates"][1] for r in records]
+    print(f"Wrote {len(records)} Point features to {OUTPUT} via {backend}.")
+    print(f"  bbox: ({min(xs):.5f}, {min(ys):.5f}, "
+          f"{max(xs):.5f}, {max(ys):.5f})")
+    print(f"  verify: ogrinfo -so -al {OUTPUT}")
+
+
+if __name__ == "__main__":
+    main()
+
+
